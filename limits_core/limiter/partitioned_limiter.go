@@ -20,19 +20,32 @@ type PartitionedLimiter struct {
 	mu                sync.Mutex
 }
 
+type partitionNameKey struct{}
+
+func WithPartitionName(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, partitionNameKey{}, name)
+}
+
 func NewPartitionedLimiter(limit limits_core.Limit, partitions []*Partition) *PartitionedLimiter {
 	a := &PartitionedLimiter{}
 	a.aLimiter = NewAbstractLimiter(limit)
 	a.Partitions = make(map[string]*Partition)
 	for _, partition := range partitions {
+		if partition == nil || partition.Name == "" {
+			continue
+		}
 		a.Partitions[partition.Name] = partition
 	}
 	a.UnknownPartition = NewPartition("unknown")
+	a.MaxDelayedThreads = 100
 	a.OnNewLimit(a.aLimiter.GetLimit())
 	return a
 }
 func (pLimiter *PartitionedLimiter) ResolvePartition(ctx context.Context) *Partition {
-	value, ok := ctx.Value("name").(string)
+	value, ok := ctx.Value(partitionNameKey{}).(string)
+	if !ok {
+		value, ok = ctx.Value("name").(string)
+	}
 	if ok {
 		p := pLimiter.Partitions[value]
 		if p == nil {
@@ -52,7 +65,7 @@ func (pLimiter *PartitionedLimiter) Acquire(ctx context.Context) limits_core.Lis
 		pLimiter.mu.Unlock()
 		if partition.BackoffMillis > 0 && pLimiter.DelayedThreads.Load() < pLimiter.MaxDelayedThreads {
 			pLimiter.DelayedThreads.Add(1)
-			time.Sleep(time.Duration(pLimiter.DelayedThreads.Load()))
+			time.Sleep(time.Duration(partition.BackoffMillis) * time.Millisecond)
 			pLimiter.DelayedThreads.Add(-1)
 		}
 		return pLimiter.aLimiter.CreateRejectedListener()
@@ -75,6 +88,7 @@ func (pLimiter *PartitionedLimiter) OnNewLimit(newLimit int) {
 	for _, partition := range pLimiter.Partitions {
 		partition.UpdateLimit(newLimit)
 	}
+	pLimiter.UnknownPartition.UpdateLimit(newLimit)
 }
 
 type PartitionedListener struct {
